@@ -145,14 +145,17 @@ impl LiveStreamTranslator {
         match kind {
             "codex.rate_limits" => {
                 self.rate_limits = parse_codex_rate_limits(payload).or(self.rate_limits.take());
-                self.emit_ping(traffic, &mut out);
+                // Emit a bare ping without prematurely committing `message_start`:
+                // early rate-limit frames arrive before `response.created` and would
+                // otherwise freeze `message_start.message.model` to the requested model.
+                self.emit_bare_ping(traffic, &mut out);
             }
             "response.created" => {
                 self.observe_response_model(payload);
                 self.emit_ping(traffic, &mut out);
             }
             "keepalive" | "response.in_progress" => {
-                self.emit_ping(traffic, &mut out);
+                self.emit_bare_ping(traffic, &mut out);
             }
             "response.web_search_call.in_progress"
             | "response.web_search_call.searching"
@@ -293,6 +296,10 @@ impl LiveStreamTranslator {
 
     fn emit_ping(&mut self, traffic: Option<&TrafficCapture>, out: &mut Vec<u8>) {
         self.ensure_message_start(traffic, out);
+        self.emit_bare_ping(traffic, out);
+    }
+
+    fn emit_bare_ping(&self, traffic: Option<&TrafficCapture>, out: &mut Vec<u8>) {
         self.emit(traffic, out, "ping", &serde_json::json!({"type": "ping"}));
     }
 
@@ -932,6 +939,9 @@ impl LiveStreamTranslator {
                 "Codex response body reported a different serving model than requested"
             );
         }
+        // Once `message_start` has already been emitted downstream (for example after a
+        // model-less `response.created` or streamed deltas), Anthropic SSE cannot rewrite
+        // `message_start.message.model` retroactively; the warning above still records it.
         if !self.message_started {
             self.model = served.to_string();
         }
@@ -1787,5 +1797,54 @@ mod tests {
         )
         .unwrap();
         assert!(second.contains(r#""model":"gpt-6.3-astra""#));
+    }
+
+    #[test]
+    fn early_rate_limits_and_keepalive_do_not_hide_substituted_model() {
+        let mut translator = LiveStreamTranslator::new("msg_3", "gpt-6.3-astra");
+        let mut out = Vec::new();
+        for event in [
+            json!({
+                "type": "codex.rate_limits",
+                "rate_limits": {"limit_reached": false}
+            }),
+            json!({"type": "keepalive"}),
+            json!({
+                "type": "response.created",
+                "response": {"id": "resp_3", "model": "gpt-5.6-luna"}
+            }),
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "delta": "hi"
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {"id": "resp_3", "model": "gpt-5.6-luna", "usage": {}}
+            }),
+        ] {
+            out.extend(translator.accept(&event, None).unwrap());
+        }
+        let rendered = String::from_utf8(out).unwrap();
+        assert_eq!(rendered.matches("event: message_start").count(), 1);
+        assert!(rendered.contains(r#""model":"gpt-5.6-luna""#));
+    }
+
+    #[test]
+    fn terminal_only_substituted_model_surfaces_when_message_not_yet_started() {
+        let mut translator = LiveStreamTranslator::new("msg_4", "gpt-6.3-astra");
+        let out = String::from_utf8(
+            translator
+                .accept(
+                    &json!({
+                        "type": "response.completed",
+                        "response": {"id": "resp_4", "model": "gpt-5.6-luna", "usage": {}}
+                    }),
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(out.contains(r#""model":"gpt-5.6-luna""#));
     }
 }

@@ -43,8 +43,12 @@ pub(crate) fn models_match(requested: &str, served: &str) -> bool {
     if req.eq_ignore_ascii_case(srv) {
         return true;
     }
-    if srv.len() == req.len() + 11 && srv[..req.len()].eq_ignore_ascii_case(req) {
-        let suffix = srv[req.len()..].as_bytes();
+    let req_bytes = req.as_bytes();
+    let srv_bytes = srv.as_bytes();
+    if srv_bytes.len() == req_bytes.len() + 11
+        && srv_bytes[..req_bytes.len()].eq_ignore_ascii_case(req_bytes)
+    {
+        let suffix = &srv_bytes[req_bytes.len()..];
         return suffix[0] == b'-'
             && suffix[1..5].iter().all(u8::is_ascii_digit)
             && suffix[5] == b'-'
@@ -84,6 +88,7 @@ mod tests {
         assert!(models_match("gpt-6.3-astra", "gpt-6.3-astra-2026-12-15"));
         assert!(!models_match("gpt-6.3-astra", "gpt-5.6-luna"));
         assert!(!models_match("gpt-6.3-astra", "gpt-6.3-astra-mini"));
+        assert!(!models_match("a", "é1234567890"));
     }
 
     #[test]

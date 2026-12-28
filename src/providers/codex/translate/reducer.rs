@@ -2018,4 +2018,20 @@ mod tests {
             }] if id == "rs_1" && encrypted_content == "opaque"
         ));
     }
+
+    #[test]
+    fn reduce_captures_terminal_only_response_model_when_created_omits_it() {
+        let upstream = format!(
+            "{}{}",
+            sse("response.created", json!({"response": {"id": "resp_1"}})),
+            sse(
+                "response.completed",
+                json!({"response": {"id": "resp_1", "model": "gpt-5.6-luna", "usage": {}}})
+            ),
+        );
+        let events = reduce_upstream_bytes(upstream.as_bytes()).unwrap();
+        assert!(events.iter().any(|event| {
+            matches!(event, ReducerEvent::ResponseModel { model } if model == "gpt-5.6-luna")
+        }));
+    }
 }
