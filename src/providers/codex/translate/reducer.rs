@@ -4,10 +4,10 @@ use crate::providers::codex::events::{
     response_is_incomplete_terminal,
 };
 
-use super::IncompleteResponsePolicy;
 use super::read_rewrite::sanitize_read_args;
 use super::reasoning_signature::{PendingReasoning, ReasoningReplay, encode_reasoning_signature};
 use super::request::ResponsesInputItem;
+use super::{IncompleteResponsePolicy, response_body_model};
 
 #[derive(Debug, Clone)]
 pub struct UpstreamStreamError {
@@ -163,6 +163,9 @@ pub enum ReducerEvent {
         index: usize,
     },
     Progress,
+    ResponseModel {
+        model: String,
+    },
     WebSearch {
         index: usize,
         result_index: usize,
@@ -324,6 +327,7 @@ pub(crate) fn reduce_upstream_bytes_with_policy(
     let mut saw_tool_use = false;
     let mut final_usage: Option<CodexUsage> = None;
     let mut latest_rate_limits: Option<CodexRateLimits> = None;
+    let mut response_model_emitted = false;
     let mut response_id: Option<String> = None;
     let mut terminal_type: Option<String> = None;
     let mut continuation_eligible = false;
@@ -448,6 +452,17 @@ pub(crate) fn reduce_upstream_bytes_with_policy(
 
         if t == "codex.rate_limits" {
             latest_rate_limits = parse_codex_rate_limits(&p).or(latest_rate_limits);
+            out.push(ReducerEvent::Progress);
+            continue;
+        }
+
+        if t == "response.created" {
+            if !response_model_emitted && let Some(served_model) = response_body_model(&p) {
+                response_model_emitted = true;
+                out.push(ReducerEvent::ResponseModel {
+                    model: served_model.to_string(),
+                });
+            }
             out.push(ReducerEvent::Progress);
             continue;
         }
@@ -852,6 +867,12 @@ pub(crate) fn reduce_upstream_bytes_with_policy(
         if t == "response.completed" || t == "response.incomplete" || t == "response.done" {
             _saw_terminal = true;
             terminal_type = Some(t.clone());
+            if !response_model_emitted && let Some(served_model) = response_body_model(&p) {
+                response_model_emitted = true;
+                out.push(ReducerEvent::ResponseModel {
+                    model: served_model.to_string(),
+                });
+            }
             response_id = p
                 .get("response")
                 .and_then(|r| r.get("id"))

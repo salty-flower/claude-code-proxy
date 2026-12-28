@@ -6,13 +6,13 @@ use crate::providers::codex::events::{
 };
 use crate::traffic::TrafficCapture;
 
-use super::IncompleteResponsePolicy;
 use super::read_rewrite::sanitize_read_args;
 use super::reasoning_signature::{PendingReasoning, encode_reasoning_signature};
 use super::reducer::{
     CodexRateLimits, CodexUsage, STOP_END_TURN, STOP_MAX_TOKENS, STOP_TOOL_USE,
     map_codex_usage_to_anthropic, parse_codex_rate_limits,
 };
+use super::{IncompleteResponsePolicy, models_match, response_body_model};
 
 const BUFFERED_READ_REPAIR_TRAILING_WHITESPACE_BYTES: usize = 1_024;
 const BUFFERED_TOOL_MAX_ARGS_BYTES: usize = 5_000_000;
@@ -55,7 +55,9 @@ struct LiveThinking {
 
 pub struct LiveStreamTranslator {
     message_id: String,
+    requested_model: String,
     model: String,
+    served_model_warned: bool,
     message_started: bool,
     blocks_by_output_index: HashMap<usize, LiveBlock>,
     item_id_to_output_index: HashMap<String, usize>,
@@ -88,9 +90,12 @@ impl LiveStreamTranslator {
         model: impl Into<String>,
         estimated_input_tokens: u64,
     ) -> Self {
+        let model = model.into();
         Self {
             message_id: message_id.into(),
-            model: model.into(),
+            requested_model: model.clone(),
+            model,
+            served_model_warned: false,
             message_started: false,
             blocks_by_output_index: HashMap::new(),
             item_id_to_output_index: HashMap::new(),
@@ -142,7 +147,11 @@ impl LiveStreamTranslator {
                 self.rate_limits = parse_codex_rate_limits(payload).or(self.rate_limits.take());
                 self.emit_ping(traffic, &mut out);
             }
-            "keepalive" | "response.created" | "response.in_progress" => {
+            "response.created" => {
+                self.observe_response_model(payload);
+                self.emit_ping(traffic, &mut out);
+            }
+            "keepalive" | "response.in_progress" => {
                 self.emit_ping(traffic, &mut out);
             }
             "response.web_search_call.in_progress"
@@ -908,12 +917,33 @@ impl LiveStreamTranslator {
         }
     }
 
+    fn observe_response_model(&mut self, payload: &serde_json::Value) {
+        let Some(served) = response_body_model(payload) else {
+            return;
+        };
+        if models_match(&self.requested_model, served) {
+            return;
+        }
+        if !self.served_model_warned {
+            self.served_model_warned = true;
+            tracing::warn!(
+                requested = %self.requested_model,
+                served = %served,
+                "Codex response body reported a different serving model than requested"
+            );
+        }
+        if !self.message_started {
+            self.model = served.to_string();
+        }
+    }
+
     fn finish(
         &mut self,
         payload: &serde_json::Value,
         traffic: Option<&TrafficCapture>,
         out: &mut Vec<u8>,
     ) {
+        self.observe_response_model(payload);
         self.close_thinking(traffic, out);
         self.close_open_blocks(traffic, out);
         self.emit_web_searches(traffic, out);
@@ -1724,5 +1754,38 @@ mod tests {
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains(r#""type":"signature_delta""#));
         assert!(translator.has_semantic_output());
+    }
+
+    #[test]
+    fn response_created_surfaces_substituted_serving_model_only() {
+        let mut rerouted = LiveStreamTranslator::new("msg_1", "gpt-6.3-astra");
+        let first = String::from_utf8(
+            rerouted
+                .accept(
+                    &json!({
+                        "type": "response.created",
+                        "response": {"id": "resp_1", "model": "gpt-5.6-luna"}
+                    }),
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(first.contains(r#""model":"gpt-5.6-luna""#));
+
+        let mut dated = LiveStreamTranslator::new("msg_2", "gpt-6.3-astra");
+        let second = String::from_utf8(
+            dated
+                .accept(
+                    &json!({
+                        "type": "response.created",
+                        "response": {"id": "resp_2", "model": "gpt-6.3-astra-2026-12-15"}
+                    }),
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(second.contains(r#""model":"gpt-6.3-astra""#));
     }
 }

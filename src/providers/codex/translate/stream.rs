@@ -6,6 +6,7 @@ use crate::traffic::TrafficCapture;
 use super::reducer::{
     ReducerEvent, UpstreamStreamError, map_codex_usage_to_anthropic, reduce_upstream_bytes,
 };
+use super::resolve_effective_model;
 use super::web_search_compat::build_web_search_compat_blocks;
 
 #[allow(dead_code)]
@@ -276,6 +277,12 @@ pub fn translate_stream_bytes_with_traffic(
         }
     };
 
+    let served_model = events.iter().find_map(|event| match event {
+        ReducerEvent::ResponseModel { model } => Some(model.as_str()),
+        _ => None,
+    });
+    let effective_model = resolve_effective_model(model, served_model);
+
     let mut out = Vec::new();
     let mut message_started = false;
     let mut open_blocks: BTreeMap<usize, OpenBlock> = BTreeMap::new();
@@ -283,7 +290,7 @@ pub fn translate_stream_bytes_with_traffic(
     let mut deferred_content_events: Vec<ReducerEvent> = Vec::new();
     let message = MessageMetadata {
         id: message_id,
-        model,
+        model: &effective_model,
         estimated_input_tokens,
     };
 
@@ -754,5 +761,29 @@ mod tests {
         assert!(thinking_delta < signature_delta);
         assert!(signature_delta < thinking_stop);
         assert!(out.contains("ccp:codex:v1:"));
+    }
+
+    #[test]
+    fn stream_surfaces_substituted_serving_model_in_message_start() {
+        let upstream = format!(
+            "{}{}{}",
+            sse_event(
+                "response.created",
+                serde_json::json!({"response":{"id":"resp_1","model":"gpt-5.6-luna"}})
+            ),
+            sse_event(
+                "response.output_text.delta",
+                serde_json::json!({"output_index":0,"delta":"hi"})
+            ),
+            sse_event(
+                "response.completed",
+                serde_json::json!({"response":{"id":"resp_1","model":"gpt-5.6-luna","usage":{}}})
+            ),
+        );
+        let out = String::from_utf8(
+            translate_stream_bytes(upstream.as_bytes(), "msg_1", "gpt-6.3-astra").unwrap(),
+        )
+        .unwrap();
+        assert!(out.contains(r#""model":"gpt-5.6-luna""#));
     }
 }

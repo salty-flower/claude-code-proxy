@@ -2,12 +2,12 @@ use serde_json::Value;
 
 use crate::traffic::TrafficCapture;
 
-use super::IncompleteResponsePolicy;
 use super::reducer::{
     AnthropicUsage, ReducerEvent, UpstreamStreamError, map_codex_usage_to_anthropic,
     reduce_upstream_bytes_with_policy,
 };
 use super::web_search_compat::{WebSearchCompatContent, build_web_search_compat_blocks};
+use super::{IncompleteResponsePolicy, resolve_effective_model};
 
 pub fn accumulate_response(
     upstream: &[u8],
@@ -73,6 +73,7 @@ fn accumulate_response_with_policy_and_traffic(
     };
 
     let mut blocks: Vec<AccumulatedBlock> = Vec::new();
+    let mut served_model: Option<String> = None;
     let mut stop_reason: Option<String> = None;
     let mut usage: Option<AnthropicUsage> = None;
     let mut web_search_events: Vec<ReducerEvent> = Vec::new();
@@ -100,6 +101,11 @@ fn accumulate_response_with_policy_and_traffic(
 
     for event in &events {
         match event {
+            ReducerEvent::ResponseModel { model: served } => {
+                if served_model.is_none() {
+                    served_model = Some(served.clone());
+                }
+            }
             ReducerEvent::WebSearch { .. } => {
                 web_search_events.push(event.clone());
             }
@@ -269,11 +275,12 @@ fn accumulate_response_with_policy_and_traffic(
         .map(|(_, content)| content)
         .collect();
 
+    let effective_model = resolve_effective_model(model, served_model.as_deref());
     let response = serde_json::json!({
         "id": message_id,
         "type": "message",
         "role": "assistant",
-        "model": model,
+        "model": effective_model,
         "content": content,
         "stop_reason": stop_reason,
         "stop_sequence": null,
@@ -618,5 +625,22 @@ mod tests {
                 .unwrap()
                 .starts_with("ccp:codex:v1:")
         );
+    }
+
+    #[test]
+    fn accumulate_surfaces_substituted_serving_model() {
+        let upstream = format!(
+            "{}{}",
+            sse_event(
+                "response.created",
+                json!({"response":{"id":"resp_1","model":"gpt-5.6-luna"}})
+            ),
+            sse_event(
+                "response.completed",
+                json!({"response":{"id":"resp_1","model":"gpt-5.6-luna","usage":{}}})
+            ),
+        );
+        let response = accumulate_response(upstream.as_bytes(), "msg_1", "gpt-6.3-astra").unwrap();
+        assert_eq!(response["model"], "gpt-5.6-luna");
     }
 }
