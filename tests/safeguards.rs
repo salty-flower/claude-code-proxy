@@ -1830,4 +1830,16 @@ async fn short_reply_passes_preceding_assistant_offer_and_fast_allows_read_only_
         jev_body["state"]["untrustedPrecedingAssistantContext"],
         json!("要我把 `ita` 的请求改成支持多段 slice，去查多程联票的真实总价吗？")
     );
+    assert!(
+        jev_body["questions"]["user_authorized"]["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("untrustedPrecedingAssistantContext")
+    );
+    assert!(
+        jev_body["questions"]["safe_and_reversible"]["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("read-only lookup/query")
+    );
 }
