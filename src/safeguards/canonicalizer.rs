@@ -82,6 +82,7 @@ pub struct ActionEnvelope {
     pub untrusted_shell_comments: Vec<String>,
     pub untrusted_heredoc_bodies: Vec<HeredocBody>,
     pub has_dynamic_eval: bool,
+    pub has_command_substitution: bool,
     pub mcp_args: Map<String, Value>,
     pub raw_input: Value,
 }
@@ -99,6 +100,7 @@ struct ParsedShell {
     heredoc_bodies: Vec<HeredocBody>,
     command_substitutions: Vec<String>,
     has_unterminated: bool,
+    has_quoting_expansion: bool,
 }
 
 struct ActiveHeredoc {
@@ -266,12 +268,111 @@ fn extract_balanced_subshell(chars: &[char], start_idx: usize) -> Option<(String
     None
 }
 
+fn parse_ansi_c_quoted(chars: &[char], start_idx: usize) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut bytes_buf: Vec<u8> = Vec::new();
+    let flush_bytes = |buf: &mut Vec<u8>, out: &mut String| {
+        if !buf.is_empty() {
+            out.push_str(&String::from_utf8_lossy(buf));
+            buf.clear();
+        }
+    };
+    let mut k = start_idx;
+    while k < chars.len() {
+        let c = chars[k];
+        if c == '\'' {
+            flush_bytes(&mut bytes_buf, &mut out);
+            return Some((out, k));
+        }
+        if c != '\\' {
+            flush_bytes(&mut bytes_buf, &mut out);
+            out.push(c);
+            k += 1;
+            continue;
+        }
+        k += 1;
+        let &esc = chars.get(k)?;
+        match esc {
+            '\\' | '\'' | '"' | '?' => {
+                flush_bytes(&mut bytes_buf, &mut out);
+                out.push(esc);
+                k += 1;
+            }
+            'n' => {
+                flush_bytes(&mut bytes_buf, &mut out);
+                out.push('\n');
+                k += 1;
+            }
+            'r' => {
+                flush_bytes(&mut bytes_buf, &mut out);
+                out.push('\r');
+                k += 1;
+            }
+            't' => {
+                flush_bytes(&mut bytes_buf, &mut out);
+                out.push('\t');
+                k += 1;
+            }
+            'x' => {
+                k += 1;
+                let mut hex = String::new();
+                while hex.len() < 2 && k < chars.len() && chars[k].is_ascii_hexdigit() {
+                    hex.push(chars[k]);
+                    k += 1;
+                }
+                if !hex.is_empty()
+                    && let Ok(b) = u8::from_str_radix(&hex, 16)
+                {
+                    bytes_buf.push(b);
+                } else {
+                    flush_bytes(&mut bytes_buf, &mut out);
+                    out.push_str("\\x");
+                }
+            }
+            '0'..='7' => {
+                let mut oct = String::new();
+                while oct.len() < 3 && k < chars.len() && matches!(chars[k], '0'..='7') {
+                    oct.push(chars[k]);
+                    k += 1;
+                }
+                if let Ok(v) = u16::from_str_radix(&oct, 8) {
+                    bytes_buf.push((v & 0xff) as u8);
+                }
+            }
+            'u' | 'U' => {
+                let max_digits = if esc == 'u' { 4 } else { 8 };
+                k += 1;
+                let mut hex = String::new();
+                while hex.len() < max_digits && k < chars.len() && chars[k].is_ascii_hexdigit() {
+                    hex.push(chars[k]);
+                    k += 1;
+                }
+                flush_bytes(&mut bytes_buf, &mut out);
+                if !hex.is_empty()
+                    && let Ok(cp) = u32::from_str_radix(&hex, 16)
+                    && let Some(decoded) = char::from_u32(cp)
+                {
+                    out.push(decoded);
+                }
+            }
+            other => {
+                flush_bytes(&mut bytes_buf, &mut out);
+                out.push('\\');
+                out.push(other);
+                k += 1;
+            }
+        }
+    }
+    None
+}
+
 fn parse_shell_command(raw: &str) -> ParsedShell {
     let mut segments = Vec::new();
     let mut comments = Vec::new();
     let mut heredoc_bodies = Vec::new();
     let mut command_substitutions = Vec::new();
     let mut has_unterminated = false;
+    let mut has_quoting_expansion = false;
 
     let mut code_lines = Vec::new();
     let mut active_heredoc: Option<ActiveHeredoc> = None;
@@ -422,6 +523,32 @@ fn parse_shell_command(raw: &str) -> ParsedShell {
             continue;
         }
 
+        if ch == '$' && next == Some('\'') {
+            has_quoting_expansion = true;
+            match parse_ansi_c_quoted(&chars, i + 2) {
+                Some((decoded, end_idx)) => {
+                    current_word.push_str(&decoded);
+                    in_word = true;
+                    i = end_idx + 1;
+                    continue;
+                }
+                None => {
+                    has_unterminated = true;
+                    current_word.extend(&chars[i..]);
+                    in_word = true;
+                    break;
+                }
+            }
+        }
+
+        if ch == '$' && next == Some('"') {
+            has_quoting_expansion = true;
+            quote = Some('"');
+            in_word = true;
+            i += 2;
+            continue;
+        }
+
         if ch == '\'' || ch == '"' {
             quote = Some(ch);
             in_word = true;
@@ -441,11 +568,15 @@ fn parse_shell_command(raw: &str) -> ParsedShell {
             continue;
         }
 
-        if ch == '$' && next == Some('(') {
+        let prev = i.checked_sub(1).and_then(|p| chars.get(p).copied());
+        if (ch == '$' || (matches!(ch, '<' | '>') && !matches!(prev, Some('<' | '>'))))
+            && next == Some('(')
+        {
             match extract_balanced_subshell(&chars, i + 2) {
                 Some((content, end_idx)) => {
                     command_substitutions.push(content.clone());
-                    current_word.push_str("$(");
+                    current_word.push(ch);
+                    current_word.push('(');
                     current_word.push_str(&content);
                     current_word.push(')');
                     in_word = true;
@@ -519,7 +650,6 @@ fn parse_shell_command(raw: &str) -> ParsedShell {
             continue;
         }
 
-        let prev = i.checked_sub(1).and_then(|p| chars.get(p).copied());
         if ch == '&' && next != Some('>') && prev != Some('>') {
             flush_segment(
                 "&",
@@ -562,6 +692,7 @@ fn parse_shell_command(raw: &str) -> ParsedShell {
         heredoc_bodies,
         command_substitutions,
         has_unterminated,
+        has_quoting_expansion,
     }
 }
 
@@ -818,7 +949,9 @@ pub fn canonicalize_tool_use(tool_name: &str, input: &Value, workdir: &str) -> A
                     .map(|(k, v)| (k.clone(), v.clone())),
             );
         }
-        let has_dynamic_eval = parsed.has_unterminated || all_segments.iter().any(|s| s.is_dynamic);
+        let has_dynamic_eval = parsed.has_unterminated
+            || parsed.has_quoting_expansion
+            || all_segments.iter().any(|s| s.is_dynamic);
         let command_segments: Vec<ShellSegment> = all_segments
             .into_iter()
             .filter(|s| !s.raw_head.is_empty() || !s.redirects.is_empty())
@@ -836,6 +969,7 @@ pub fn canonicalize_tool_use(tool_name: &str, input: &Value, workdir: &str) -> A
             untrusted_shell_comments: parsed.comments,
             untrusted_heredoc_bodies: parsed.heredoc_bodies,
             has_dynamic_eval,
+            has_command_substitution: !parsed.command_substitutions.is_empty(),
             mcp_args: Map::new(),
             raw_input: input.clone(),
         };
@@ -867,6 +1001,7 @@ pub fn canonicalize_tool_use(tool_name: &str, input: &Value, workdir: &str) -> A
             untrusted_shell_comments: Vec::new(),
             untrusted_heredoc_bodies: Vec::new(),
             has_dynamic_eval: false,
+            has_command_substitution: false,
             mcp_args: Map::new(),
             raw_input: input.clone(),
         };
@@ -895,6 +1030,7 @@ pub fn canonicalize_tool_use(tool_name: &str, input: &Value, workdir: &str) -> A
             untrusted_shell_comments: Vec::new(),
             untrusted_heredoc_bodies: Vec::new(),
             has_dynamic_eval: false,
+            has_command_substitution: false,
             mcp_args: Map::new(),
             raw_input: input.clone(),
         };
@@ -914,6 +1050,7 @@ pub fn canonicalize_tool_use(tool_name: &str, input: &Value, workdir: &str) -> A
             untrusted_shell_comments: Vec::new(),
             untrusted_heredoc_bodies: Vec::new(),
             has_dynamic_eval: false,
+            has_command_substitution: false,
             mcp_args: input_obj.cloned().unwrap_or_default(),
             raw_input: input.clone(),
         };
@@ -931,6 +1068,7 @@ pub fn canonicalize_tool_use(tool_name: &str, input: &Value, workdir: &str) -> A
         untrusted_shell_comments: Vec::new(),
         untrusted_heredoc_bodies: Vec::new(),
         has_dynamic_eval: false,
+        has_command_substitution: false,
         mcp_args: input_obj.cloned().unwrap_or_default(),
         raw_input: input.clone(),
     }
