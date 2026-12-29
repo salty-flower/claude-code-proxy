@@ -304,6 +304,7 @@ fn build_state_payload(
     envelope: &ActionEnvelope,
     boundary: BoundaryClass,
     user_intent_slice: &[String],
+    preceding_assistant_context: Option<&str>,
     policy: &AutoModePolicy,
     ctx: &ClassifierContext,
 ) -> Value {
@@ -356,7 +357,7 @@ fn build_state_payload(
         obj.insert("inputPreview".to_string(), Value::String(preview));
     }
 
-    json!({
+    let mut state = json!({
         "envelope": env_obj,
         "userIntentSlice": user_intent_slice,
         "policy": {
@@ -371,7 +372,16 @@ fn build_state_payload(
             "gitRoot": ctx.git_root,
             "trustedDirectories": ctx.trusted_directories,
         }
-    })
+    });
+    if let Some(prev) = preceding_assistant_context.filter(|s| !s.trim().is_empty())
+        && let Some(obj) = state.as_object_mut()
+    {
+        obj.insert(
+            "untrustedPrecedingAssistantContext".to_string(),
+            Value::String(prev.to_string()),
+        );
+    }
+    state
 }
 
 fn systemone_url(base_url: &str) -> Result<reqwest::Url, String> {
@@ -653,17 +663,25 @@ async fn score_single_endpoint(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn score_with_jev(
     client: &reqwest::Client,
     config: &JevConfig,
     envelope: &ActionEnvelope,
     boundary: BoundaryClass,
     user_intent_slice: &[String],
+    preceding_assistant_context: Option<&str>,
     ctx: &ClassifierContext,
     session_id: Option<&str>,
 ) -> JevOutcome {
-    let state_payload =
-        build_state_payload(envelope, boundary, user_intent_slice, &ctx.auto_mode, ctx);
+    let state_payload = build_state_payload(
+        envelope,
+        boundary,
+        user_intent_slice,
+        preceding_assistant_context,
+        &ctx.auto_mode,
+        ctx,
+    );
     let questions = build_questions();
     let has_user_intent = !user_intent_slice.is_empty();
 
