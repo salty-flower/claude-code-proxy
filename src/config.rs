@@ -48,6 +48,18 @@ struct FileConfig {
     pub grok: Option<GrokConfig>,
     pub opencode: Option<GatewayFileConfig>,
     pub commandcode: Option<GatewayFileConfig>,
+    pub safeguard: Option<SafeguardFileConfig>,
+}
+
+#[derive(Deserialize, Clone)]
+struct SafeguardFileConfig {
+    pub model: Option<String>,
+    #[serde(rename = "fallbackModel")]
+    pub fallback_model: Option<String>,
+    #[serde(rename = "timeoutMs")]
+    pub timeout_ms: Option<u64>,
+    #[serde(rename = "baseUrl")]
+    pub base_url: Option<String>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -354,6 +366,30 @@ pub fn config_override_summary_lines(cfg: &LoadedConfig) -> Vec<String> {
     {
         out.push("CCP_AUTO_REVIEW_EFFORT (env)".to_string());
     }
+    if env
+        .get("CCP_SAFEGUARD_MODEL")
+        .is_some_and(|raw| !raw.is_empty())
+    {
+        out.push("CCP_SAFEGUARD_MODEL (env)".to_string());
+    }
+    if env
+        .get("CCP_SAFEGUARD_FALLBACK_MODEL")
+        .is_some_and(|raw| !raw.is_empty())
+    {
+        out.push("CCP_SAFEGUARD_FALLBACK_MODEL (env)".to_string());
+    }
+    if env
+        .get("CCP_SAFEGUARD_TIMEOUT_MS")
+        .is_some_and(|raw| !raw.is_empty())
+    {
+        out.push("CCP_SAFEGUARD_TIMEOUT_MS (env)".to_string());
+    }
+    if env
+        .get("CCP_SAFEGUARD_BASE_URL")
+        .is_some_and(|raw| !raw.is_empty())
+    {
+        out.push("CCP_SAFEGUARD_BASE_URL (env)".to_string());
+    }
     if let Some(file_cfg) = file {
         if let Some(bind_address) = file_cfg.bind_address {
             out.push(format!("bindAddress: {bind_address}"));
@@ -403,6 +439,20 @@ pub fn config_override_summary_lines(cfg: &LoadedConfig) -> Vec<String> {
             }
             if let Some(path) = commandcode.models_file.filter(|raw| !raw.is_empty()) {
                 out.push(format!("commandcode.modelsFile: {path}"));
+            }
+        }
+        if let Some(safeguard) = file_cfg.safeguard {
+            if let Some(model) = safeguard.model.filter(|raw| !raw.is_empty()) {
+                out.push(format!("safeguard.model: {model}"));
+            }
+            if let Some(fallback) = safeguard.fallback_model.filter(|raw| !raw.is_empty()) {
+                out.push(format!("safeguard.fallbackModel: {fallback}"));
+            }
+            if let Some(ms) = safeguard.timeout_ms {
+                out.push(format!("safeguard.timeoutMs: {ms}"));
+            }
+            if let Some(url) = safeguard.base_url.filter(|raw| !raw.is_empty()) {
+                out.push(format!("safeguard.baseUrl: {url}"));
             }
         }
         if let Some(codex) = file_cfg.codex {
@@ -1052,6 +1102,123 @@ pub fn auto_review_effort() -> Option<String> {
 
 fn valid_auto_review_effort(effort: &str) -> bool {
     matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")
+}
+
+// ---------------------------------------------------------------------------
+// Server-side Auto Mode safeguard review (System One / Jev)
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_SAFEGUARD_MODEL: &str = "opencode-go/jev-1.16";
+pub const DEFAULT_COMMANDCODE_SAFEGUARD_MODEL: &str = "commandcode/typesafe/jev";
+pub const DEFAULT_SAFEGUARD_TIMEOUT_MS: u64 = 5_000;
+pub const MIN_SAFEGUARD_TIMEOUT_MS: u64 = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SafeguardFallbackSetting {
+    /// Automatically fall back from OpenCode Go to Command Code (`commandcode/typesafe/jev`)
+    /// when a Command Code API key is configured.
+    Auto,
+    /// Never fall back to a second safeguard gateway.
+    Disabled,
+    /// Fall back to an explicitly named gateway/model (e.g. `commandcode/typesafe/jev-1.14.0`
+    /// or `opencode-go/jev-1.16`).
+    Explicit(String),
+}
+
+fn is_disabled_toggle(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "off" | "disabled" | "none" | "0" | "false"
+    )
+}
+
+fn parse_safeguard_model_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_disabled_toggle(trimmed) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn parse_safeguard_fallback_value(raw: &str) -> SafeguardFallbackSetting {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return SafeguardFallbackSetting::Auto;
+    }
+    if is_disabled_toggle(trimmed) {
+        return SafeguardFallbackSetting::Disabled;
+    }
+    SafeguardFallbackSetting::Explicit(trimmed.to_string())
+}
+
+/// Decision model used to evaluate Claude Code server-side `safeguards` checks.
+/// Defaults to `opencode-go/jev-1.16` via OpenCode Go System One; also accepts
+/// `commandcode/typesafe/jev` / `commandcode/typesafe/jev-1.14.0` for Command Code.
+/// Set `CCP_SAFEGUARD_MODEL=off` to disable.
+pub fn safeguard_model() -> Option<String> {
+    if let Ok(raw) = std::env::var("CCP_SAFEGUARD_MODEL")
+        && !raw.trim().is_empty()
+    {
+        return parse_safeguard_model_value(&raw);
+    }
+    if let Some(model) = read_file_config(&paths::config_dir())
+        .and_then(|file| file.safeguard)
+        .and_then(|sg| sg.model)
+        .filter(|raw| !raw.trim().is_empty())
+    {
+        return parse_safeguard_model_value(&model);
+    }
+    Some(DEFAULT_SAFEGUARD_MODEL.to_string())
+}
+
+/// Optional fallback safeguard model tried when the primary System One gateway is
+/// unavailable (missing key, quota/429/402/403, 5xx, timeout, or connection error).
+/// Defaults to `Auto` (OpenCode Go -> `commandcode/typesafe/jev` when Command Code
+/// has a key configured); set `CCP_SAFEGUARD_FALLBACK_MODEL=off` to disable.
+pub fn safeguard_fallback_model() -> SafeguardFallbackSetting {
+    if let Ok(raw) = std::env::var("CCP_SAFEGUARD_FALLBACK_MODEL")
+        && !raw.trim().is_empty()
+    {
+        return parse_safeguard_fallback_value(&raw);
+    }
+    if let Some(fallback) = read_file_config(&paths::config_dir())
+        .and_then(|file| file.safeguard)
+        .and_then(|sg| sg.fallback_model)
+        .filter(|raw| !raw.trim().is_empty())
+    {
+        return parse_safeguard_fallback_value(&fallback);
+    }
+    SafeguardFallbackSetting::Auto
+}
+
+pub fn safeguard_timeout_ms() -> u64 {
+    if let Ok(raw) = std::env::var("CCP_SAFEGUARD_TIMEOUT_MS")
+        && let Ok(ms) = raw.trim().parse::<u64>()
+        && ms >= MIN_SAFEGUARD_TIMEOUT_MS
+    {
+        return ms;
+    }
+    if let Some(ms) = read_file_config(&paths::config_dir())
+        .and_then(|file| file.safeguard)
+        .and_then(|sg| sg.timeout_ms)
+        .filter(|ms| *ms >= MIN_SAFEGUARD_TIMEOUT_MS)
+    {
+        return ms;
+    }
+    DEFAULT_SAFEGUARD_TIMEOUT_MS
+}
+
+pub fn safeguard_base_url_override() -> Option<String> {
+    if let Ok(raw) = std::env::var("CCP_SAFEGUARD_BASE_URL")
+        && !raw.trim().is_empty()
+    {
+        return Some(raw.trim().to_string());
+    }
+    read_file_config(&paths::config_dir())
+        .and_then(|file| file.safeguard)
+        .and_then(|sg| sg.base_url)
+        .filter(|raw| !raw.trim().is_empty())
+        .map(|url| url.trim().to_string())
 }
 
 // ---------------------------------------------------------------------------

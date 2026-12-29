@@ -248,10 +248,31 @@ pub fn app_with_options(
     )
 }
 
+pub fn app_with_safeguard_config(
+    registry: Arc<Registry>,
+    safeguard_config: Option<crate::safeguards::jev::JevConfig>,
+) -> Router {
+    app_with_state_config(
+        registry,
+        None,
+        AppFeatures::default(),
+        Some(safeguard_config),
+    )
+}
+
 pub fn app_with_features(
     registry: Arc<Registry>,
     monitor: Option<MonitorHandle>,
     features: AppFeatures,
+) -> Router {
+    app_with_state_config(registry, monitor, features, None)
+}
+
+fn app_with_state_config(
+    registry: Arc<Registry>,
+    monitor: Option<MonitorHandle>,
+    features: AppFeatures,
+    safeguard_config_override: Option<Option<crate::safeguards::jev::JevConfig>>,
 ) -> Router {
     let native_responses = features
         .responses_api
@@ -283,6 +304,7 @@ pub fn app_with_features(
         chat_completions,
         images,
         transcriptions,
+        safeguard_config_override,
     });
     let router = Router::new()
         .route("/healthz", get(healthz))
@@ -327,6 +349,7 @@ struct AppState {
     chat_completions: Option<Arc<ChatCompletionsBackend>>,
     images: Option<Arc<CodexImagesBackend>>,
     transcriptions: Option<Arc<CodexTranscriptionBackend>>,
+    safeguard_config_override: Option<Option<crate::safeguards::jev::JevConfig>>,
 }
 
 async fn handler_monitor(
@@ -1831,6 +1854,10 @@ async fn dispatch_request(
     } else {
         conversation_identity
     };
+    let extracted_safeguard = crate::safeguards::extract_request(&mut body);
+    let safeguard_request = (!count_tokens).then_some(extracted_safeguard).flatten();
+    let safeguard_session_id = context.session_id.clone();
+    let safeguard_traffic = context.traffic.clone();
     // The substitute needs its own copy of the request, so take one only when
     // this model has a fallback configured.
     let fallback = (!count_tokens)
@@ -1887,6 +1914,33 @@ async fn dispatch_request(
     );
     let status = response.status();
     if status.is_success() {
+        let response = if let Some(safeguard_request) = safeguard_request {
+            match state.safeguard_config_override.as_ref() {
+                Some(override_cfg) => {
+                    crate::safeguards::attach_safeguard_results_with_config(
+                        response,
+                        safeguard_request,
+                        req_id.clone(),
+                        safeguard_session_id,
+                        safeguard_traffic,
+                        override_cfg.clone(),
+                    )
+                    .await
+                }
+                None => {
+                    crate::safeguards::attach_safeguard_results(
+                        response,
+                        safeguard_request,
+                        req_id.clone(),
+                        safeguard_session_id,
+                        safeguard_traffic,
+                    )
+                    .await
+                }
+            }
+        } else {
+            response
+        };
         return monitor_response_body(response, request_guard);
     }
 
