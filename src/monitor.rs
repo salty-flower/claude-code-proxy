@@ -79,6 +79,10 @@ pub enum MonitorEvent {
         request_id: String,
         project: String,
     },
+    SessionIdentified {
+        request_id: String,
+        session_id: String,
+    },
     SessionSequenceResolved {
         request_id: String,
         session_seq: u64,
@@ -545,6 +549,14 @@ impl MonitorStore {
             } => {
                 if let Some(active) = self.active.get_mut(&request_id) {
                     active.project = Some(project);
+                }
+            }
+            MonitorEvent::SessionIdentified {
+                request_id,
+                session_id,
+            } => {
+                if let Some(active) = self.active.get_mut(&request_id) {
+                    active.session_id = Some(session_id);
                 }
             }
             MonitorEvent::SessionSequenceResolved {

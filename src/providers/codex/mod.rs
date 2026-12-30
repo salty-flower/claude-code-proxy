@@ -317,6 +317,17 @@ impl CodexProvider {
             previous_response_id_enabled,
         );
         let turn_id = continuation.turn_id();
+        // Compare the stable request prefix within this process without logging content.
+        static PREFIX_HASH: std::sync::LazyLock<std::collections::hash_map::RandomState> =
+            std::sync::LazyLock::new(std::collections::hash_map::RandomState::new);
+        use std::hash::BuildHasher;
+        let prefix = serde_json::to_vec(&(
+            &translated.instructions,
+            &translated.tools,
+            translated.input.first(),
+        ))
+        .unwrap_or_default();
+        let prefix_hash = format!("{:016x}", PREFIX_HASH.hash_one(prefix));
         let configured_transport = config::codex_transport();
         let transport = configured_transport.as_str();
         let upstream_started_at = Instant::now();
@@ -346,6 +357,15 @@ impl CodexProvider {
                     serde_json::json!(continuation.candidate().input_delta.as_ref().map(Vec::len)),
                 ),
                 ("turnId".to_string(), serde_json::json!(turn_id)),
+                (
+                    "hasPromptCacheKey".into(),
+                    serde_json::json!(translated.prompt_cache_key.is_some()),
+                ),
+                (
+                    "continuationDisabledReason".into(),
+                    serde_json::json!(continuation.candidate().disabled_reason),
+                ),
+                ("prefixHash".into(), serde_json::json!(prefix_hash)),
             ])),
         );
 
@@ -543,7 +563,7 @@ impl CodexProvider {
                 );
             }
             update_continuation_from_upstream(
-                ctx.session_id.as_deref(),
+                &ctx,
                 &request_continuation,
                 compaction_attempt,
                 &translated,
@@ -575,7 +595,7 @@ impl CodexProvider {
                         );
                     }
                     update_continuation_from_upstream(
-                        ctx.session_id.as_deref(),
+                        &ctx,
                         &request_continuation,
                         compaction_attempt,
                         &translated,
@@ -1074,7 +1094,7 @@ async fn live_stream_response_once(
             record_live_stream_progress(&ctx, &pending_chunk);
             if terminal {
                 update_continuation_from_upstream(
-                    ctx.session_id.as_deref(),
+                    &ctx,
                     &request_continuation,
                     compaction.attempt,
                     &request_body,
@@ -1097,7 +1117,7 @@ async fn live_stream_response_once(
         }
         if terminal {
             update_continuation_from_upstream(
-                ctx.session_id.as_deref(),
+                &ctx,
                 &request_continuation,
                 compaction.attempt,
                 &request_body,
@@ -1524,7 +1544,7 @@ fn remaining_live_stream_response(
                     }
                     if terminal {
                         update_continuation_from_upstream(
-                            ctx.session_id.as_deref(),
+                            &ctx,
                             &request_continuation,
                             compaction.attempt,
                             &request_body,
@@ -1776,7 +1796,7 @@ fn codex_stream_error_type(err: &client::CodexError) -> &'static str {
 
 #[allow(clippy::too_many_arguments)]
 fn update_continuation_from_upstream(
-    session_id: Option<&str>,
+    ctx: &RequestContext,
     continuation: &ContinuationReservation,
     compaction_attempt: Option<CompactionAttempt>,
     request_body: &translate::request::ResponsesRequest,
@@ -1784,7 +1804,28 @@ fn update_continuation_from_upstream(
     socket_id: Option<u64>,
     compact_boundary: bool,
 ) {
-    match finish_metadata_from_upstream(upstream_body) {
+    let session_id = ctx.session_id.as_deref();
+    let finish = finish_metadata_from_upstream(upstream_body);
+    let usage = finish
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .and_then(|f| f.usage.as_ref());
+    create_logger("codex").info(
+        "codex_cache_usage",
+        Some(serde_json::Map::from_iter([
+            ("reqId".into(), serde_json::json!(&ctx.req_id)),
+            (
+                "inputTokens".into(),
+                serde_json::json!(usage.and_then(|u| u.input_tokens)),
+            ),
+            (
+                "cachedTokens".into(),
+                serde_json::json!(usage.and_then(|u| u.input_tokens_details_cached)),
+            ),
+        ])),
+    );
+    match finish {
         Ok(Some(finish)) if finish.continuation_eligible => {
             if compact_boundary {
                 activate_compaction(

@@ -1468,9 +1468,6 @@ async fn dispatch_request(
     let method = req.method().clone();
     let uri = req.uri().clone();
     let headers = req.headers().clone();
-    let conversation_identity = (!count_tokens)
-        .then(|| ConversationIdentity::from_headers(&headers))
-        .flatten();
     let path = uri.path().to_string();
     let query = redacted_query(&uri);
     let endpoint = if count_tokens {
@@ -1487,9 +1484,9 @@ async fn dispatch_request(
             ("query".to_string(), json!(&query)),
         ])),
     );
-    let session_id = req
+    let mut session_id = req
         .headers()
-        .get("x-claude-code-session-id")
+        .get(crate::request_identity::CLAUDE_SESSION_HEADER)
         .and_then(|value| value.to_str().ok())
         .map(std::string::ToString::to_string);
     if let Some(monitor) = state.monitor.as_ref() {
@@ -1581,6 +1578,42 @@ async fn dispatch_request(
             return with_request_id(response, &req_id);
         }
     };
+
+    let mut identity_headers = headers.clone();
+    let source = if let Some(id) =
+        crate::request_identity::metadata_session(&headers, body.extra.get("metadata"))
+    {
+        identity_headers.insert(
+            crate::request_identity::CLAUDE_SESSION_HEADER,
+            id.parse().expect("UUID header"),
+        );
+        if let Some(monitor) = state.monitor.as_ref() {
+            monitor.publish(crate::monitor::MonitorEvent::SessionIdentified {
+                request_id: req_id.clone(),
+                session_id: id.clone(),
+            });
+        }
+        session_id = Some(id);
+        "metadata"
+    } else if session_id.is_some() {
+        "header"
+    } else {
+        "none"
+    };
+    let conversation_identity = (!count_tokens)
+        .then(|| ConversationIdentity::from_headers(&identity_headers))
+        .flatten();
+    log.info(
+        "request_session",
+        Some(serde_json::Map::from_iter([
+            ("reqId".into(), json!(&req_id)),
+            ("sessionSource".into(), json!(source)),
+            (
+                "hasAgentHeader".into(),
+                json!(headers.contains_key(CLAUDE_AGENT_HEADER)),
+            ),
+        ])),
+    );
 
     if let Some(thread) = body.extra.remove("thread")
         && thread.get("type").and_then(Value::as_str) != Some("create")

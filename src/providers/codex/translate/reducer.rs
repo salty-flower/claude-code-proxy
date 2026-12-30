@@ -185,6 +185,7 @@ pub enum ReducerEvent {
 
 #[derive(Debug, Clone)]
 pub struct FinishMetadata {
+    pub usage: Option<CodexUsage>,
     pub continuation_eligible: bool,
     pub response_id: Option<String>,
     pub output_items: Vec<ResponsesInputItem>,
@@ -293,8 +294,10 @@ pub fn finish_metadata_from_upstream(
             continuation_eligible,
             response_id,
             output_items,
+            usage,
             ..
         } => Some(FinishMetadata {
+            usage,
             continuation_eligible,
             response_id,
             output_items,
@@ -1699,6 +1702,27 @@ mod tests {
         assert!(metadata.continuation_eligible);
         assert_eq!(metadata.response_id.as_deref(), Some("resp_1"));
         assert_eq!(metadata.output_items.len(), 1);
+    }
+
+    #[test]
+    fn finish_preserves_missing_zero_and_positive_cache_counts() {
+        for cached in [None, Some(0_u64), Some(128)] {
+            let mut usage = json!({"input_tokens": 256});
+            if let Some(count) = cached {
+                usage["input_tokens_details"] = json!({"cached_tokens":count});
+            }
+            let upstream = sse(
+                "response.completed",
+                json!({"response":{"id":"resp_1","usage":usage}}),
+            );
+            let usage = finish_metadata_from_upstream(upstream.as_bytes())
+                .unwrap()
+                .unwrap()
+                .usage
+                .unwrap();
+            assert_eq!(usage.input_tokens, Some(256));
+            assert_eq!(usage.input_tokens_details_cached, cached);
+        }
     }
 
     #[test]

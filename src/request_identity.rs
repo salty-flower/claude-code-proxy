@@ -32,6 +32,27 @@ impl ConversationIdentity {
     }
 }
 
+/// Claude Code's per-model redirect can omit the session header. Only accept
+/// the nested UUID, never an opaque user/device identifier or a malformed header.
+pub fn metadata_session(
+    headers: &HeaderMap,
+    metadata: Option<&serde_json::Value>,
+) -> Option<String> {
+    if headers.contains_key(CLAUDE_SESSION_HEADER) {
+        return None;
+    }
+    let raw = metadata?.get("user_id")?.as_str()?;
+    if raw.len() > 4096 {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct User {
+        session_id: uuid::Uuid,
+    }
+    let user: User = serde_json::from_str(raw).ok()?;
+    (!user.session_id.is_nil()).then(|| user.session_id.to_string())
+}
+
 #[derive(Debug)]
 enum ParsedHeader<'a> {
     Missing,
@@ -90,6 +111,36 @@ mod tests {
             );
         }
         headers
+    }
+
+    #[test]
+    fn metadata_only_fills_missing_sessions_and_preserves_lineage() {
+        let sid = uuid::Uuid::new_v4().to_string();
+        let metadata =
+            serde_json::json!({"user_id":serde_json::json!({"session_id":sid}).to_string()});
+        let mut h = headers(&[(CLAUDE_AGENT_HEADER, "child")]);
+        let resolved = metadata_session(&h, Some(&metadata)).unwrap();
+        assert_eq!(resolved, sid);
+        h.insert(CLAUDE_SESSION_HEADER, resolved.parse().unwrap());
+        assert_eq!(
+            ConversationIdentity::from_headers(&h),
+            Some(ConversationIdentity::Agent(sid, "child".into()))
+        );
+        for existing in ["other", "", "invalid,value"] {
+            h.insert(CLAUDE_SESSION_HEADER, existing.parse().unwrap());
+            assert!(metadata_session(&h, Some(&metadata)).is_none());
+        }
+        for raw in [
+            "opaque",
+            "{}",
+            r#"{"session_id":"not-a-uuid"}"#,
+            r#"{"session_id":"00000000-0000-0000-0000-000000000000"}"#,
+        ] {
+            assert!(
+                metadata_session(&HeaderMap::new(), Some(&serde_json::json!({"user_id":raw})))
+                    .is_none()
+            );
+        }
     }
 
     #[test]
